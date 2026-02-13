@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SokWatch RAG — Intelligence Query Console</title>
+  <meta name="description"
+    content="SokWatch RAG system for querying security data across unstructured logs, structured databases, and vector stores." />
+
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet" />
+
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+
+<body>
+  <div class="app" id="app">
+
+    <!-- ── Header ───────────────────────────────────── -->
+    <header class="header">
+      <div class="header__brand">
+        <button class="header__menu-btn" id="menuToggle" aria-label="Toggle sidebar">☰</button>
+        <div class="header__logo">S</div>
+        <span class="header__title">SokWatch RAG</span>
+        <span class="header__subtitle">Intelligence Query Console</span>
+      </div>
+      <div class="header__status" id="statusIndicator">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">Ready</span>
+      </div>
+    </header>
+
+    <!-- ── Sidebar ──────────────────────────────────── -->
+    <aside class="sidebar" id="sidebar">
+
+      <!-- Project Context -->
+      <div class="sidebar__section">
+        <label class="sidebar__label">Organization ID</label>
+        <input type="text" class="sidebar__input" id="orgId" placeholder="e.g. acme_corp" spellcheck="false" />
+      </div>
+
+      <div class="sidebar__section">
+        <label class="sidebar__label">Project ID</label>
+        <input type="text" class="sidebar__input" id="projectId" placeholder="e.g. soc_2024" spellcheck="false" />
+      </div>
+
+      <!-- Ingest Button -->
+      <div class="sidebar__section">
+        <button class="ingest-btn" id="ingestBtn">
+          <span class="ingest-btn__icon">⚡</span>
+          Index Data
+        </button>
+        <div class="ingest-status" id="ingestStatus"></div>
+      </div>
+
+      <!-- Intent -->
+      <div class="sidebar__section">
+        <label class="sidebar__label">Query Intent</label>
+        <div class="intent-selector" id="intentSelector">
+          <button class="intent-btn active" data-intent="auto">Auto</button>
+          <button class="intent-btn" data-intent="correlation">Correlate</button>
+          <button class="intent-btn" data-intent="structured">SQL</button>
+          <button class="intent-btn" data-intent="unstructured">Docs</button>
+        </div>
+      </div>
+
+      <!-- Source Filters -->
+      <div class="sidebar__section">
+        <label class="sidebar__label">Data Sources</label>
+        <div class="source-toggles" id="sourceToggles">
+          <label class="source-toggle">
+            <input type="checkbox" value="qdrant" checked />
+            <span class="source-toggle__label">Qdrant (Logs & Docs)</span>
+            <span class="source-toggle__icon">🔍</span>
+          </label>
+          <label class="source-toggle">
+            <input type="checkbox" value="postgresql" checked />
+            <span class="source-toggle__label">PostgreSQL (Alerts)</span>
+            <span class="source-toggle__icon">🛡️</span>
+          </label>
+          <label class="source-toggle">
+            <input type="checkbox" value="questdb" checked />
+            <span class="source-toggle__label">QuestDB (Parsed Logs)</span>
+            <span class="source-toggle__icon">📊</span>
+          </label>
+          <label class="source-toggle">
+            <input type="checkbox" value="clickhouse" checked />
+            <span class="source-toggle__label">ClickHouse (EVTX)</span>
+            <span class="source-toggle__icon">📁</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Query History -->
+      <div class="sidebar__section">
+        <label class="sidebar__label">Recent Queries</label>
+        <div class="history-list" id="historyList">
+          <!-- Populated dynamically -->
+        </div>
+        <button class="history-clear" id="historyClear">Clear history</button>
+      </div>
+    </aside>
+
+    <!-- ── Main Chat ────────────────────────────────── -->
+    <main class="main">
+      <!-- Progress Overlay -->
+      <div class="progress-overlay hidden" id="progressOverlay">
+        <div class="progress-card">
+          <div class="progress-card__header">
+            <span class="progress-card__title">Indexing Documents</span>
+            <span class="progress-card__counter" id="progressCounter">0 / 0</span>
+          </div>
+          <div class="progress-bar">
+            <div class="progress-bar__fill" id="progressBarFill"></div>
+          </div>
+          <div class="progress-card__file" id="progressFile">Scanning bucket...</div>
+          <div class="progress-card__details" id="progressDetails"></div>
+          <div class="progress-log" id="progressLog"></div>
+        </div>
+      </div>
+
+      <div class="chat" id="chatContainer">
+        <!-- Empty state -->
+        <div class="chat__empty" id="chatEmpty">
+          <div class="chat__empty-icon">🛡️</div>
+          <div class="chat__empty-title">SokWatch Intelligence Console</div>
+          <div class="chat__empty-hint">
+            Ask a question about your security data. Queries are auto-routed to the best pipeline —
+            or select a specific intent and data sources from the sidebar.
+          </div>
+          <div class="chat__empty-examples" id="exampleQueries">
+            <div class="chat__example" data-query="What do we know about 172.16.0.51?">
+              🔎 What do we know about 172.16.0.51?
+            </div>
+            <div class="chat__example" data-query="How many critical alerts in the last 24 hours?">
+              📊 How many critical alerts in the last 24 hours?
+            </div>
+            <div class="chat__example" data-query="Is the hash d41d8cd98f00b204e9800998ecf8427e malicious?">
+              🔒 Is the hash d41d8cd98f00b204e9800998ecf8427e malicious?
+            </div>
+            <div class="chat__example" data-query="Summarize the uploaded firewall policy document">
+              📄 Summarize the uploaded firewall policy document
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Input -->
+      <div class="input-area">
+        <form class="input-area__form" id="queryForm">
+          <textarea class="input-area__textarea" id="queryInput"
+            placeholder="Ask about IPs, hashes, CVEs, alerts, logs, or uploaded documents..." rows="1"></textarea>
+          <button type="submit" class="input-area__send" id="sendBtn" aria-label="Send query">
+            ➤
+          </button>
+        </form>
+      </div>
+    </main>
+
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+
+</html>

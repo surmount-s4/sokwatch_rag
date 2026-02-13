@@ -1,0 +1,39 @@
+# ═══════════════════════════════════════════════════════════
+# SokWatch RAG — Python Dependencies
+# Install: pip install -r requirements.txt
+# ═══════════════════════════════════════════════════════════
+
+# ── Core Framework ────────────────────────────────────────
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+pydantic>=2.10.0
+pydantic-settings>=2.7.0
+
+# ── LLM Providers ────────────────────────────────────────
+openai>=1.60.0
+anthropic>=0.43.0
+
+# ── Embeddings (local) ───────────────────────────────────
+sentence-transformers>=3.4.0
+
+# ── Vector DB ────────────────────────────────────────────
+qdrant-client>=1.13.0
+
+# ── Document Extraction (Docling) ────────────────────────
+docling>=2.70.0
+
+# ── SQL Validation ───────────────────────────────────────
+sqlglot>=26.0.0
+
+# ── Database Clients ─────────────────────────────────────
+asyncpg>=0.30.0
+clickhouse-connect>=0.8.0
+httpx>=0.28.0
+
+# ── MinIO (Object Storage) ──────────────────────────────
+minio>=7.2.0
+
+# ── Utilities ────────────────────────────────────────────
+python-dotenv>=1.0.0
+structlog>=24.0.0
+tiktoken>=0.8.0

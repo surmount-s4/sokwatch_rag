@@ -1,0 +1,72 @@
+[project]
+name = "sokwatch-rag"
+version = "0.1.0"
+description = "SokWatch RAG System — Hybrid structured + unstructured query engine"
+requires-python = ">=3.12"
+
+dependencies = [
+    # ── Core Framework ──────────────────────────
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+
+    # ── LLM Providers ──────────────────────────
+    "openai>=1.60.0",
+    "anthropic>=0.43.0",
+
+    # ── Embeddings (local) ─────────────────────
+    "sentence-transformers>=3.4.0",
+
+    # ── Vector DB ──────────────────────────────
+    "qdrant-client>=1.13.0",
+
+    # ── Document Extraction (Docling primary) ────
+    "docling>=2.70.0",
+
+    # ── SQL Validation ─────────────────────────
+    "sqlglot>=26.0.0",
+
+    # ── Database Clients ───────────────────────
+    "asyncpg>=0.30.0",
+    "clickhouse-connect>=0.8.0",
+    "httpx>=0.28.0",
+
+    # ── MinIO ──────────────────────────────────
+    "minio>=7.2.0",
+
+    # ── Utilities ──────────────────────────────
+    "python-dotenv>=1.0.0",
+    "structlog>=24.0.0",
+    "tiktoken>=0.8.0",
+]
+
+[project.optional-dependencies]
+legacy = [
+    # Legacy document extractors (fallback if Docling is unavailable)
+    "unstructured[all-docs]>=0.16.0",
+    "python-docx>=1.1.0",
+    "pymupdf>=1.25.0",
+    "markitdown>=0.1.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.9.0",
+    "pyrefly>=0.10.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

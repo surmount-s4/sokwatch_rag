@@ -1,0 +1,1 @@
+"""SokWatch RAG — Schema package."""
