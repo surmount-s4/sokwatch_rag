@@ -1,378 +1,544 @@
-# SokWatch RAG — Setup & Usage Guide
+# SokWatch RAG
 
-> Hybrid **Retrieval-Augmented Generation** system that answers natural-language questions by combining **unstructured document search** (vector RAG) and **structured database querying** (Text-to-SQL).
+> **Agentic Retrieval-Augmented Generation** for cybersecurity log analysis.
+> Answers natural-language questions by combining vector search, structured database querying, cross-source correlation, knowledge graph traversal, and LLM synthesis — all in one unified pipeline.
 
 ---
 
 ## Table of Contents
 
-1. [Architecture Overview](#architecture-overview)
-2. [Prerequisites](#prerequisites)
-3. [Setup on Ubuntu](#setup-on-ubuntu)
-4. [Setup on Windows (No Docker)](#setup-on-windows-no-docker)
-5. [Configuration](#configuration)
-6. [Running the Server](#running-the-server)
-7. [API Reference](#api-reference)
-8. [Usage Examples](#usage-examples)
-9. [Project Structure](#project-structure)
-10. [Troubleshooting](#troubleshooting)
+1. [What Is This?](#what-is-this)
+2. [Architecture](#architecture)
+3. [Complete Query Flow](#complete-query-flow)
+4. [Ingestion Flow](#ingestion-flow)
+5. [Project Structure](#project-structure)
+6. [Prerequisites](#prerequisites)
+7. [Setup — Ubuntu](#setup--ubuntu)
+8. [Setup — Windows](#setup--windows)
+9. [Configuration Reference](#configuration-reference)
+10. [API Reference](#api-reference)
+11. [Usage Examples](#usage-examples)
+12. [Advanced Features](#advanced-features)
+13. [Troubleshooting](#troubleshooting)
 
 ---
 
-## Architecture Overview
+## What Is This?
+
+SokWatch RAG is an **agentic retrieval system** built for security operations. It ingests firewall logs, EVTX files, PDFs, PCAP summaries, and other security documents into a vector store, then answers analyst questions using the best retrieval strategy automatically:
+
+| Capability | What It Does |
+|---|---|
+| **Vector Search** | Semantic similarity search across ingested documents and logs |
+| **Text-to-SQL** | Translates questions into SQL and runs them against PostgreSQL, ClickHouse, QuestDB |
+| **Cross-Source Correlation** | Extracts entities (IPs, hashes, CVEs) and fans out to ALL data sources |
+| **Knowledge Graph (GraphRAG)** | Traces multi-hop entity relationships via Neo4j |
+| **Hybrid Search** | Combines BM25 lexical search with vector search using Reciprocal Rank Fusion |
+| **Cross-Encoder Reranking** | Re-scores results with a BAAI/bge-reranker-base model for precision |
+| **Multi-Step Retrieval** | Auto-reformulates queries when initial results are poor |
+| **Feedback Logging** | Captures every query lifecycle to JSONL for analysis and tuning |
+
+### Example Questions It Can Answer
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│                    FastAPI Server (:8100)                 │
-│                                                          │
-│  POST /api/rag/query ──► Query Router                    │
-│                           ├─ Unstructured (Vector RAG)   │
-│                           │   Embed ► Qdrant ► LLM       │
-│                           ├─ Structured (Text-to-SQL)    │
-│                           │   LLM ► Validate ► Execute   │
-│                           └─ Hybrid (both pipelines)     │
-│                                                          │
-│  POST /api/rag/ingest ──► Ingestion Pipeline             │
-│                           MinIO ► Extract ► Chunk ►      │
-│                           Embed ► Qdrant                 │
-└──────────────────────────────────────────────────────────┘
+"What IP addresses were involved in brute force attempts?"     → Hybrid Search + Correlation
+"How many critical firewall alerts in the last 24 hours?"      → Text-to-SQL (PostgreSQL)
+"Summarize the incident response playbook"                     → Full Document Summary
+"What other hosts did 172.16.0.51 communicate with?"           → Knowledge Graph + Correlation
+"Show events between 2pm and 4pm yesterday"                    → Temporal Range Search
+"Compare alert patterns between two subnets"                   → Correlation + Graph Enrichment
+```
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         FastAPI Server (:8100)                              │
+│                                                                             │
+│  POST /api/rag/query ─────► Query Analyzer (LLM)                           │
+│                                  │                                          │
+│                                  ▼                                          │
+│                            RetrievalPlan                                    │
+│                     (intent, strategy, filters)                             │
+│                                  │                                          │
+│                    ┌─────────────┼─────────────────┐                        │
+│                    ▼             ▼                  ▼                        │
+│              ┌──────────┐ ┌──────────┐      ┌─────────────┐                │
+│              │  Vector   │ │ Text-to  │      │ Correlation │                │
+│              │  Search   │ │   SQL    │      │   Engine    │                │
+│              └────┬──────┘ └──────────┘      └──────┬──────┘                │
+│                   │                                  │                       │
+│              Multi-Step                        Knowledge                    │
+│              Retriever                          Graph                       │
+│              (reformulate                      (Neo4j)                      │
+│               if needed)                                                    │
+│                   │                                                         │
+│              Cross-Encoder                                                  │
+│              Reranker                                                       │
+│                   │                                                         │
+│              ┌────▼────┐                                                    │
+│              │   LLM   │──────────► Answer                                  │
+│              └─────────┘                                                    │
+│                                                                             │
+│  POST /api/rag/ingest ────► Ingestion Pipeline                              │
+│                              MinIO ► Extract ► Classify ► Chunk ►           │
+│                              Embed ► Qdrant + Knowledge Graph               │
+│                                                                             │
+│  Feedback Logger ──────────► data/feedback/*.jsonl                           │
+└─────────────────────────────────────────────────────────────────────────────┘
 
 External Services:
-  • Ollama (LLM + Embeddings)    — inference server
-  • Qdrant (Vector DB)           — semantic search
-  • MinIO (Object Storage)       — document source
-  • PostgreSQL / ClickHouse / QuestDB — structured data
+  • Ollama         — LLM inference + embeddings (mistral-nemo + nomic-embed-text)
+  • Qdrant         — Vector database for semantic search
+  • Neo4j          — Knowledge graph for entity relationships
+  • MinIO          — Object storage (document source)
+  • PostgreSQL     — Firewall analysis data
+  • ClickHouse     — EVTX / PCAP analytics
+  • QuestDB        — Time-series parsed logs
 ```
 
-### How the Query Router Works
+---
 
-| User Question Contains | Routed To | Example |
+## Complete Query Flow
+
+Here's what happens end-to-end when a user asks a question:
+
+### Phase 1: Query Analysis
+
+```
+User: "Which IPs triggered the most firewall alerts?"
+                    │
+                    ▼
+           ┌───────────────┐
+           │ Query Analyzer │ ← LLM classifies intent + picks strategy
+           │   (LLM call)   │
+           └───────┬───────┘
+                   │
+                   ▼
+           RetrievalPlan {
+             intent: "structured",
+             strategy: "db_query",
+             rewritten_query: "Top IPs by alert count",
+             target_db: "postgresql",
+             confidence: 0.92,
+             reasoning: "Aggregation query over firewall alerts"
+           }
+```
+
+The **Query Analyzer** (`pipelines/query_analyzer.py`) uses the LLM to produce a structured `RetrievalPlan` with:
+
+| Field | Purpose |
+|---|---|
+| `intent` | High-level category: `unstructured`, `structured`, `correlation`, `temporal` |
+| `strategy` | Exact retrieval method: `vector_search`, `db_query`, `hybrid_search`, `temporal_range`, `full_doc_summary`, `correlation` |
+| `rewritten_query` | Optimized version of the user's question |
+| `target_db` | For SQL queries: `postgresql`, `clickhouse`, or `questdb` |
+| `time_filter` | For temporal queries: start/end timestamps |
+| `metadata_keys` | Metadata fields to filter on |
+| `confidence` | 0–1 confidence score |
+
+Falls back to keyword-based classification if the LLM call fails.
+
+### Phase 2: Strategy Dispatch
+
+Based on `strategy`, the **Query Router** (`router/query_router.py`) dispatches to the right pipeline:
+
+| Strategy | Pipeline | What Happens |
 |---|---|---|
-| "document", "file", "policy", "report" … | **Unstructured** (Vector RAG) | *"What does the incident response playbook say?"* |
-| "how many", "alerts", "firewall", "count" … | **Structured** (Text-to-SQL) | *"How many critical alerts in the last 24 hours?"* |
-| Keywords from **both** categories | **Hybrid** (both pipelines merged) | *"Compare the policy document with actual firewall alert counts"* |
+| `vector_search` | Multi-Step → Unstructured RAG | Embed query → Qdrant search → Rerank → LLM answer |
+| `hybrid_search` | Multi-Step → Hybrid (BM25 + Vector) | BM25 + Vector → RRF fusion → Rerank → LLM answer |
+| `db_query` | Text-to-SQL | LLM generates SQL → Validate → Execute → Format |
+| `temporal_range` | Unstructured RAG (temporal) | Time-filtered Qdrant search → Rerank → LLM answer |
+| `full_doc_summary` | Unstructured RAG (summary) | Map-reduce summarization over all chunks |
+| `correlation` | Correlation Engine + Knowledge Graph | Entity extraction → Fan-out to all DBs → Graph enrichment → LLM synthesis |
+
+### Phase 3: Multi-Step Retrieval (if enabled)
+
+For `vector_search` and `hybrid_search` strategies, the **Multi-Step Retriever** (`pipelines/multi_step.py`) wraps the pipeline:
+
+```
+Step 1: Normal retrieval
+         │
+         ▼
+    Score check: top score < 0.5 OR chunks < 2?
+         │
+    NO ──┘──── YES
+    │              │
+    ▼              ▼
+  Return     LLM reformulates query
+  results    "login failures" → "authentication denied events"
+                   │
+                   ▼
+             Step 2: Retry with new query
+                   │
+                   ▼
+             Deduplicate + merge best results
+```
+
+### Phase 4: Cross-Encoder Reranking (if enabled)
+
+After retrieval, results pass through the **Cross-Encoder Reranker** (`pipelines/reranker.py`):
+
+```
+Initial results (from Qdrant):    Reranked results:
+  [0] score=0.82 (partially relevant)    [0] score=0.94 (highly relevant) ← was #3
+  [1] score=0.79 (not great)             [1] score=0.87 (relevant) ← was #0
+  [2] score=0.77 (decent)                [2] score=0.65 (okay) ← was #2
+  [3] score=0.75 (actually the best)     [3] score=0.31 (not relevant) ← was #1
+```
+
+Uses `BAAI/bge-reranker-base` — a cross-encoder that reads (query, document) pairs jointly for much more accurate relevance scoring than embedding cosine similarity alone.
+
+### Phase 5: LLM Synthesis
+
+The final context (chunks + metadata + graph context) is sent to the LLM, which produces a cited, structured answer.
+
+### Phase 6: Feedback Logging
+
+Every query lifecycle is logged to `data/feedback/rag_feedback_YYYY-MM-DD.jsonl`:
+
+```json
+{
+  "timestamp": "2026-02-18T14:30:00Z",
+  "query": "Which IPs triggered the most alerts?",
+  "strategy": "db_query",
+  "intent": "structured",
+  "confidence": 0.92,
+  "latency_ms": 1240.5,
+  "chunk_count": 0,
+  "top_chunk_score": null,
+  "reranked": false,
+  "answer_length": 450
+}
+```
+
+---
+
+## Ingestion Flow
+
+When you call `POST /api/rag/ingest`, here's the full pipeline:
+
+```
+MinIO Bucket
+    │
+    ▼
+┌───────────────────┐
+│  MinIO Loader      │  Scan bucket → list objects → download to temp
+│  minio_loader.py   │
+└────────┬──────────┘
+         │
+         ▼
+┌───────────────────┐
+│  Content Classifier│  Sample first 20 lines → is this a log file or document?
+│  content_classifier│  → "log" (structured timestamps) or "document" (prose)
+└────────┬──────────┘
+         │
+    ┌────┴────┐
+    ▼         ▼
+┌────────┐ ┌──────────┐
+│  Log   │ │ Document │
+│Chunker │ │ Chunker  │
+└───┬────┘ └────┬─────┘
+    │           │
+    │   ┌───────┘
+    ▼   ▼
+┌───────────────────┐
+│  Embedding Service │  Batch embed all chunks (Ollama / local / OpenAI)
+│  embedding_service │
+└────────┬──────────┘
+         │
+    ┌────┴────┐
+    ▼         ▼
+┌────────┐ ┌──────────────┐
+│ Qdrant │ │ Knowledge    │
+│ Store  │ │ Graph (Neo4j)│
+└────────┘ └──────────────┘
+```
+
+### Log Chunking (for security logs)
+
+The **Log Chunker** (`ingestion/log_chunker.py`) is purpose-built for firewall, IDS, and system logs:
+
+1. **Parse**: Auto-detects log format (syslog, JSON, CSV, CEF, EVTX) via `log_parsers.py`
+2. **Group by time**: Groups log entries within configurable time windows (default: 60 seconds)
+3. **Fuzzy template grouping**: Lines with Jaccard similarity ≥ 0.3 merge into the same chunk (reduces redundancy)
+4. **Enrich metadata**: Extracts IPs, ports, HTTP methods, status codes into chunk metadata
+5. **Summary chunk**: Creates one document-level summary chunk with file stats (date range, line count, content types)
+
+### Document Chunking (for PDFs, DOCX, TXT, etc.)
+
+The **Document Chunker** (`ingestion/chunker.py`) supports multiple strategies:
+
+| Strategy | How It Works |
+|---|---|
+| `semantic` | Splits on topic boundaries using embedding similarity |
+| `recursive` | Splits by paragraphs → sentences → words, respecting size limits |
+| `fixed` | Fixed-size token windows with configurable overlap |
+
+### Entity Extraction (during ingestion)
+
+The **Entity Extractor** (`pipelines/entity_extractor.py`) uses regex to identify security entities in every chunk:
+
+| Entity Type | Pattern Examples |
+|---|---|
+| IP | `192.168.1.1`, `10.0.0.0/24` |
+| Domain | `evil.example.com` |
+| Hash | MD5, SHA1, SHA256 |
+| CVE | `CVE-2024-12345` |
+| Hostname | `WIN-SERVER01` |
+| Port | `:443`, `:8080` |
+
+Extracted entities are stored in **chunk metadata** (for filtered search) and in the **Knowledge Graph** (for relationship traversal).
+
+---
+
+## Project Structure
+
+```
+sokwatch-rag/
+│
+├── .env                              # Environment configuration
+├── config.py                         # All settings (Pydantic BaseSettings)
+├── pyproject.toml                    # Python project metadata & dependencies
+├── requirements.txt                  # Pip dependencies
+├── docker-compose.qdrant.yml         # Docker Compose for Qdrant
+│
+├── api/
+│   └── main.py                       # FastAPI app — all REST endpoints
+│
+├── frontend/
+│   ├── index.html                    # Web UI (served by FastAPI)
+│   ├── styles.css                    # UI styling
+│   └── app.js                        # Chat interface + ingestion controls
+│
+├── router/
+│   └── query_router.py               # Agentic query routing + strategy dispatch
+│
+├── pipelines/
+│   ├── query_analyzer.py             # LLM-powered intent classification → RetrievalPlan
+│   ├── unstructured_rag.py           # Vector RAG: ingest + query + temporal + hybrid
+│   ├── text_to_sql.py                # LLM → SQL generation → validation → execution
+│   ├── sql_validator.py              # SQL safety: whitelist, injection checks
+│   ├── correlation.py                # Cross-source entity correlation engine
+│   ├── entity_extractor.py           # Regex-based security entity extraction
+│   ├── bm25_search.py                # BM25 lexical index + RRF fusion
+│   ├── reranker.py                   # Cross-encoder reranking (BAAI/bge-reranker-base)
+│   ├── multi_step.py                 # Query reformulation + retry logic
+│   ├── knowledge_graph.py            # Neo4j graph: entities, relationships, traversal
+│   └── feedback_logger.py            # Async JSONL query lifecycle logging
+│
+├── ingestion/
+│   ├── minio_loader.py               # MinIO bucket scanner + downloader
+│   ├── extractors.py                 # Text extraction (PDF, DOCX, TXT, HTML, etc.)
+│   ├── content_classifier.py         # Auto-detect log vs document
+│   ├── chunker.py                    # Document chunking (semantic/recursive/fixed)
+│   ├── log_chunker.py                # Log-specific chunker (temporal + template grouping)
+│   └── log_parsers.py                # Log format parsers (syslog, JSON, CSV, CEF)
+│
+├── embeddings/
+│   └── embedding_service.py          # Embedding providers (Ollama / local / OpenAI)
+│
+├── schema/
+│   └── catalog.py                    # Database schema catalog for Text-to-SQL
+│
+└── vectordb/
+    └── qdrant_store.py               # Qdrant CRUD + multi-tenant filtered search
+```
 
 ---
 
 ## Prerequisites
 
-| Dependency | Minimum Version | Purpose |
-|---|---|---|
-| **Ubuntu** | 22.04+ | Host OS |
-| **Python** | 3.12+ | Runtime |
-| **Docker & Docker Compose** | 24+ / v2+ | Qdrant container |
-| **Ollama** | latest | LLM inference + embeddings |
-| **MinIO** | latest | Document storage (already part of your SokWatch stack) |
-| **PostgreSQL** | 14+ | Firewall analysis DB *(optional for Text-to-SQL)* |
-| **ClickHouse** | 23+ | EVTX/PCAP analytics DB *(optional for Text-to-SQL)* |
-| **QuestDB** | 7+ | Time-series logs DB *(optional for Text-to-SQL)* |
+| Dependency | Version | Purpose | Required? |
+|---|---|---|---|
+| **Python** | 3.12+ | Runtime | ✅ Yes |
+| **Ollama** | latest | LLM + Embeddings | ✅ Yes |
+| **Qdrant** | latest | Vector database | ✅ Yes |
+| **MinIO** | latest | Document source | ✅ Yes |
+| **Docker** | 24+ | For Neo4j container | ⚡ For Knowledge Graph |
+| **Neo4j** | 5 Community | Knowledge graph | ⚡ Optional |
+| **PostgreSQL** | 14+ | Firewall analysis | ⚡ For Text-to-SQL |
+| **ClickHouse** | 23+ | EVTX/PCAP analytics | ⚡ For Text-to-SQL |
+| **QuestDB** | 7+ | Time-series logs | ⚡ For Text-to-SQL |
 
-> **Note:** The databases (PostgreSQL, ClickHouse, QuestDB) are only required if you plan to use the **Structured (Text-to-SQL)** pipeline.  The **Unstructured (Vector RAG)** pipeline only needs Ollama + Qdrant + MinIO.
+> The system works with **just Ollama + Qdrant + MinIO** for vector search. Databases, Neo4j, and reranking are optional enhancements.
 
 ---
 
-## Setup on Ubuntu
+## Setup — Ubuntu
 
-### 1. Install System Dependencies
+### 1. System Dependencies
 
 ```bash
-# Update packages
 sudo apt update && sudo apt upgrade -y
-
-# Install Python 3.12+ (Ubuntu 24.04 ships 3.12 by default)
 sudo apt install -y python3.12 python3.12-venv python3-pip git curl
-
-# Install Docker (for Qdrant)
 sudo apt install -y docker.io docker-compose-v2
 sudo usermod -aG docker $USER
-# Log out and log back in for the group change to take effect
+# Log out and back in
 ```
 
-### 2. Install Ollama
+### 2. Install Ollama + Models
 
 ```bash
 curl -fsSL https://ollama.com/install.sh | sh
-
-# Pull the required models
-ollama pull mistral-nemo:12b-instruct-2407-fp16    # LLM (generation)
+ollama pull mistral-nemo:12b-instruct-2407-fp16    # LLM
 ollama pull nomic-embed-text:v1.5                   # Embeddings (768d)
 ```
 
-> **Tip:** If your Ubuntu machine doesn't have a GPU, use a smaller model:
->
-> ```bash
-> ollama pull mistral:7b       # lighter alternative
-> ollama pull nomic-embed-text  # same embeddings, works on CPU
-> ```
->
-> Then update `RAG_LLM_MODEL` and `RAG_EMBEDDING_DEVICE=cpu` in your `.env`.
-
-### 3. Start Qdrant (Vector Database)
+### 3. Start Qdrant
 
 ```bash
 cd /path/to/sokwatch-rag
-
-# Start Qdrant via docker compose
 docker compose -f docker-compose.qdrant.yml up -d
-
-# Verify it's running
-curl http://localhost:6333/healthz
-# Expected: {"title":"qdrant - vectorass engine","version":"..."}
+curl http://localhost:6333/healthz   # Verify
 ```
 
-### 4. Clone / Copy the Project
+### 4. Start Neo4j (optional, for Knowledge Graph)
 
 ```bash
-# If you have it as a folder, just scp or rsync it
-scp -r sokwatch-rag/ user@ubuntu-machine:/home/user/sokwatch-rag
-
-# --- OR if you have it in git ---
-git clone <your-repo-url>
-cd sokwatch-rag
+docker run -d --name sokwatch-neo4j \
+  -p 7474:7474 -p 7687:7687 \
+  -v neo4j_data:/data \
+  -e NEO4J_AUTH=neo4j/sokwatch123 \
+  -e 'NEO4J_PLUGINS=["apoc"]' \
+  --restart unless-stopped \
+  neo4j:5-community
 ```
 
-### 5. Create Virtual Environment & Install Dependencies
+### 5. Install Python Dependencies
 
 ```bash
-cd /path/to/sokwatch-rag
-
-# Create venv
 python3.12 -m venv .venv
 source .venv/bin/activate
-
-# Install the project and all dependencies
 pip install -e ".[dev]"
+# Or: pip install -r requirements.txt
 ```
 
-> **Note on `unstructured[all-docs]`:** This may require additional system packages:
->
-> ```bash
-> sudo apt install -y libmagic1 poppler-utils tesseract-ocr libreoffice
-> ```
-
-### 6. Configure Environment Variables
+### 6. Configure & Run
 
 ```bash
-# Copy the example env file
 cp .env.example .env
-
-# Edit with your actual values
-nano .env
+nano .env   # Set your endpoints
+python -m api.main
+# → http://localhost:8100
 ```
-
-Key values to change:
-
-```ini
-# Point to YOUR Ollama instance
-RAG_LLM_BASE_URL=http://localhost:11434
-RAG_EMBEDDING_BASE_URL=http://localhost:11434
-
-# If no GPU, set:
-RAG_EMBEDDING_DEVICE=cpu
-
-# MinIO credentials (match your existing SokWatch setup)
-RAG_MINIO_ENDPOINT=localhost:9010
-RAG_MINIO_ACCESS_KEY=sokwatch
-RAG_MINIO_SECRET_KEY=sokwatchpass
-RAG_MINIO_BUCKET=miscellaneous
-
-# Database connections (if using Text-to-SQL)
-RAG_POSTGRES_HOST=localhost
-RAG_POSTGRES_PASSWORD=your_password
-
-RAG_CLICKHOUSE_HOST=localhost
-RAG_QUESTDB_HOST=localhost
-```
-
-See the full [Configuration Reference](#configuration) below.
 
 ---
 
-## Setup on Windows (No Docker)
-
-> Your remote services (MinIO, PostgreSQL, ClickHouse, QuestDB, Ollama) are already accessible. Only **Qdrant** needs to run locally on Windows.
+## Setup — Windows
 
 ### 1. Install Python 3.12+ (via pyenv-win)
 
-`pyenv-win` lets you install Python versions side-by-side without touching your system Python.
-
 ```powershell
-# Install pyenv-win (official installer)
 Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/pyenv-win/pyenv-win/master/pyenv-win/install-pyenv-win.ps1" -OutFile "./install-pyenv-win.ps1"; &"./install-pyenv-win.ps1"
-
-# ⚠️ Close and reopen your terminal after install, then:
+# Reopen terminal
 pyenv install 3.12.8
 pyenv global 3.12.8
-
-# Verify
-python --version   # Should show 3.12.8
 ```
 
-### 2. Install Qdrant (Binary)
+### 2. Install Qdrant (Binary — no Docker needed)
+
+Download from [Qdrant releases](https://github.com/qdrant/qdrant/releases) (`qdrant-x86_64-pc-windows-msvc.zip`), extract, and run:
 
 ```powershell
-# Download the latest Windows release from GitHub
-# https://github.com/qdrant/qdrant/releases
-# Look for qdrant-x86_64-pc-windows-msvc.zip
-
-# Extract and run:
-.\qdrant.exe
+.\qdrant.exe   # Starts on localhost:6333
 ```
 
-Qdrant will start on `http://localhost:6333`. Verify:
+### 3. Install Docker Desktop + Neo4j (optional)
+
+Install [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/), then:
 
 ```powershell
-curl http://localhost:6333/healthz
+docker run -d --name sokwatch-neo4j -p 7474:7474 -p 7687:7687 -v neo4j_data:/data -e NEO4J_AUTH=neo4j/sokwatch123 -e "NEO4J_PLUGINS=[""apoc""]" --restart unless-stopped neo4j:5-community
 ```
 
-> **Tip:** Create a `storage/` folder next to `qdrant.exe` — it stores your vector data there by default.
-
-### 3. Install Ollama (if not using remote)
-
-```powershell
-winget install Ollama.Ollama
-
-# Pull models
-ollama pull mistral-nemo:12b-instruct-2407-fp16
-ollama pull nomic-embed-text:v1.5
-```
-
-> Skip this if you're pointing to a remote Ollama server via `RAG_LLM_BASE_URL`.
-
-### 4. Clone / Copy the Project
-
-```powershell
-# Copy the project folder to your machine
-# Or git clone:
-git clone <your-repo-url>
-cd sokwatch-rag
-```
-
-### 5. Create Virtual Environment & Install
+### 4. Install Dependencies
 
 ```powershell
 cd C:\path\to\sokwatch-rag
-
-# pyenv already set 3.12.8, so this uses it automatically
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-
-# Install dependencies
 pip install -r requirements.txt
+pip install neo4j sentence-transformers   # For Knowledge Graph + Reranking
 ```
 
-### 6. Configure `.env`
+### 5. Configure & Run
 
 ```powershell
 copy .env.example .env
-notepad .env
-```
-
-Key values for Windows (pointing to your remote servers):
-
-```ini
-# Qdrant runs locally
-RAG_QDRANT_HOST=localhost
-RAG_QDRANT_PORT=6333
-
-# Remote Ollama
-RAG_LLM_BASE_URL=http://172.16.0.144:11434
-RAG_EMBEDDING_BASE_URL=http://172.16.0.144:11434
-
-# Remote MinIO
-RAG_MINIO_ENDPOINT=172.16.0.134:9010
-RAG_MINIO_ACCESS_KEY=sokwatch
-RAG_MINIO_SECRET_KEY=sokwatchpass
-RAG_MINIO_BUCKET=miscellaneous
-
-# Remote databases (optional, for Text-to-SQL)
-RAG_POSTGRES_HOST=172.16.0.134
-RAG_CLICKHOUSE_HOST=172.16.0.134
-RAG_QUESTDB_HOST=172.16.0.134
-```
-
-### 7. Run the Server
-
-```powershell
+notepad .env   # Set your endpoints
 python -m api.main
-# Server starts at http://0.0.0.0:8100
-# Frontend at  http://localhost:8100
+# → http://localhost:8100
 ```
 
-### 8. Use the Frontend
+### 6. Use the Frontend
 
 1. Open `http://localhost:8100` in your browser
 2. Enter your **Organization ID** and **Project ID** in the sidebar
-3. Click **⚡ Index Data** — the progress bar shows file-by-file ingestion
-4. Once indexing completes, start querying in the chat
+3. Click **⚡ Index Data** — watch real-time progress via SSE
+4. Start querying in the chat
 
 ---
 
-## Configuration
+## Configuration Reference
 
-All settings use environment variables with the `RAG_` prefix and are loaded via [Pydantic Settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/).
+All settings use `RAG_` prefix and are loaded with [Pydantic Settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/).
 
-### Settings Groups
+### Core Settings
 
 | Group | Prefix | Key Variables |
 |---|---|---|
-| **LLM** | `RAG_LLM_` | `PROVIDER`, `MODEL`, `API_KEY`, `BASE_URL`, `TEMPERATURE` |
+| **LLM** | `RAG_LLM_` | `PROVIDER`, `MODEL`, `API_KEY`, `BASE_URL`, `TEMPERATURE`, `MAX_TOKENS` |
 | **Embedding** | `RAG_EMBEDDING_` | `PROVIDER`, `MODEL`, `DIMENSIONS`, `DEVICE`, `BASE_URL` |
 | **Qdrant** | `RAG_QDRANT_` | `HOST`, `PORT`, `GRPC_PORT`, `COLLECTION_PREFIX` |
-| **Chunking** | `RAG_CHUNK_` | `SIZE` (tokens), `OVERLAP`, `STRATEGY` |
+| **Chunking** | `RAG_CHUNK_` | `SIZE`, `OVERLAP`, `STRATEGY` (semantic/recursive/fixed) |
+| **Log Chunking** | `RAG_LOG_CHUNK_` | `STRATEGY`, `WINDOW_SECONDS`, `MAX_LINES_PER_CHUNK`, `SIMILARITY_THRESHOLD` |
 | **Retrieval** | `RAG_` | `TOP_K`, `SIMILARITY_THRESHOLD`, `MAX_CONTEXT_CHUNKS` |
-| **SQL Safety** | `RAG_SQL_` | `MAX_ROWS`, `TIMEOUT`, `READONLY`, `VALIDATE` |
+| **SQL Safety** | `RAG_SQL_` | `MAX_ROWS`, `TIMEOUT`, `READONLY`, `ENABLE_VALIDATION` |
+
+### Data Source Connections
+
+| Group | Prefix | Key Variables |
+|---|---|---|
 | **MinIO** | `RAG_MINIO_` | `ENDPOINT`, `ACCESS_KEY`, `SECRET_KEY`, `BUCKET` |
 | **PostgreSQL** | `RAG_POSTGRES_` | `HOST`, `PORT`, `DATABASE`, `USER`, `PASSWORD` |
 | **ClickHouse** | `RAG_CLICKHOUSE_` | `HOST`, `PORT`, `DATABASE`, `USER`, `PASSWORD` |
 | **QuestDB** | `RAG_QUESTDB_` | `HOST`, `PORT` |
-| **Server** | `RAG_SERVER_` | `HOST`, `PORT`, `LOG_LEVEL` |
+
+### Advanced Feature Settings
+
+| Group | Prefix | Key Variables | Default |
+|---|---|---|---|
+| **Knowledge Graph** | `RAG_GRAPH_` | `ENABLED`, `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `MAX_HOPS` | Disabled |
+| **Reranking** | `RAG_RERANK_` | `ENABLED`, `MODEL`, `TOP_K` | Disabled |
+| **Multi-Step** | `RAG_MULTISTEP_` | `ENABLED`, `SCORE_THRESHOLD`, `MIN_CHUNKS`, `MAX_STEPS` | Disabled |
 
 ### Supported LLM Providers
 
-| Provider | `RAG_LLM_PROVIDER` | Requires API Key? |
+| Provider | `RAG_LLM_PROVIDER` | API Key? |
 |---|---|---|
 | Ollama (local) | `ollama` | No |
-| OpenAI | `openai` | Yes (`RAG_LLM_API_KEY`) |
-| Anthropic | `anthropic` | Yes (`RAG_LLM_API_KEY`) |
-| Azure OpenAI | `azure_openai` | Yes (`RAG_LLM_API_KEY`) |
+| OpenAI | `openai` | Yes |
+| Anthropic | `anthropic` | Yes |
+| Azure OpenAI | `azure_openai` | Yes |
 
 ### Supported Embedding Providers
 
 | Provider | `RAG_EMBEDDING_PROVIDER` | Notes |
 |---|---|---|
-| Ollama | `ollama` | Recommended — same server as LLM |
-| Local (sentence-transformers) | `local` | Downloads model, runs on device |
+| Ollama | `ollama` | Same server as LLM |
+| Local | `local` | Downloads model via sentence-transformers |
 | OpenAI | `openai` | Uses `text-embedding-3-small` etc. |
 
 ---
 
-## Running the Server
+## API Reference
 
-```bash
-# Make sure venv is activated
-source .venv/bin/activate
+### `GET /api/rag/health`
 
-# Start the RAG API server
-python -m api.main
-
-# Server starts at http://0.0.0.0:8100
-# Swagger UI at  http://localhost:8100/docs
-```
-
-Or, using `uvicorn` directly:
-
-```bash
-uvicorn api.main:app --host 0.0.0.0 --port 8100 --reload
-```
-
-### Verify It's Running
-
-```bash
-curl http://localhost:8100/api/rag/health
-```
-
-Expected response:
+Health check — returns service configuration.
 
 ```json
 {
@@ -388,210 +554,183 @@ Expected response:
 
 ---
 
-## API Reference
-
-### `GET /api/rag/health`
-
-Health check — returns service configuration and status.
-
----
-
 ### `POST /api/rag/ingest`
 
-Ingest documents from MinIO into the vector store.
+Ingest documents from MinIO into the vector store. Streams real-time SSE progress events.
 
-**Request body:**
-
+**Request:**
 ```json
 {
   "org_id": "org-1",
   "project_id": "proj-1",
-  "bucket": "miscellaneous",
+  "bucket": "kv_log",
   "prefix": ""
 }
 ```
 
-**Response:**
-
-```json
-{
-  "total_documents": 5,
-  "successful": 4,
-  "failed": 1,
-  "total_chunks": 127,
-  "details": [
-    {
-      "object_key": "reports/incident_report.pdf",
-      "success": true,
-      "chunks_created": 42,
-      "text_length": 18230,
-      "error": null
-    }
-  ]
-}
-```
-
-**What happens during ingestion:**
-
-1. Scans the MinIO bucket for supported files (`.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.json`, `.yaml`, `.log`, `.html`, etc.)
-2. Downloads each file to a temp directory
-3. Extracts text (PyMuPDF for PDFs, python-docx for Word, plain read for text)
-4. Chunks the text using the configured strategy (`semantic` / `recursive` / `fixed`)
-5. Generates embeddings via the configured provider (Ollama/local/OpenAI)
-6. Upserts vector documents into the Qdrant collection with `org_id` + `project_id` scoping
+**SSE Events:** `scanning` → `processing` (per file) → `complete`
 
 ---
 
 ### `POST /api/rag/query`
 
-Ask a natural-language question. The router auto-classifies and routes.
+Ask a question. Auto-routes to the best pipeline.
 
-**Request body:**
-
+**Request:**
 ```json
 {
-  "question": "What is the incident response procedure?",
+  "question": "What IPs had the most denied connections?",
   "org_id": "org-1",
   "project_id": "proj-1",
   "intent": null,
-  "top_k": 5
+  "top_k": 5,
+  "sources": null
 }
 ```
 
 | Field | Type | Description |
 |---|---|---|
-| `question` | string | Your natural-language question (min 3 chars) |
+| `question` | string | Natural language question (min 3 chars) |
 | `org_id` | string | Organization ID for multi-tenant isolation |
 | `project_id` | string | Project ID for multi-tenant isolation |
-| `intent` | string \| null | Force routing: `"unstructured"`, `"structured"`, or `"hybrid"`. Auto-detected if null. |
-| `top_k` | int | Number of vector search results (1–50, default 5) |
+| `intent` | string \| null | Force: `"unstructured"`, `"structured"`, `"hybrid"`, `"correlation"`. Auto if null. |
+| `top_k` | int | Number of vector results (1–50, default 5) |
+| `sources` | list \| null | For correlation: `["qdrant", "postgresql", "questdb", "clickhouse"]` |
 
 **Response:**
-
 ```json
 {
-  "query": "What is the incident response procedure?",
-  "intent": "unstructured",
-  "answer": "According to the Incident Response Playbook (Source 1), the procedure involves...",
+  "query": "What IPs had the most denied connections?",
+  "intent": "hybrid",
+  "answer": "Based on the firewall logs, the top denied IPs are...",
   "sources": [
     {
       "type": "document",
-      "source": "incident_response_playbook.pdf",
-      "score": 0.89,
-      "snippet": "Step 1: Identify the scope..."
+      "source": "firewall_2026-02-17.log",
+      "score": 0.91,
+      "snippet": "172.16.0.51 → DENY ..."
     }
   ],
   "metadata": {
     "has_unstructured": true,
     "has_structured": false,
-    "structured_sql": null,
-    "structured_row_count": null
+    "retrieval_plan": { ... }
   }
 }
 ```
 
 ---
 
+### `POST /api/rag/correlate`
+
+Entity-based cross-source correlation.
+
+**Request:**
+```json
+{
+  "question": "What do we know about 172.16.0.51?",
+  "org_id": "org-1",
+  "project_id": "proj-1",
+  "sources": ["qdrant", "postgresql"]
+}
+```
+
+Extracts entities from the question, fans out to selected data sources, runs the Knowledge Graph for N-hop neighbors, and synthesizes a unified answer.
+
+---
+
 ### `GET /api/rag/status`
 
-Returns Qdrant collection stats and current configuration.
+Returns Qdrant collection statistics and system configuration.
 
 ---
 
 ## Usage Examples
 
-### Step-by-Step: Ingest Documents, Then Query
+### Full Workflow: Ingest → Query
 
 ```bash
-# 1. Upload files to your MinIO bucket first (via MinIO Console or mc CLI)
-mc cp incident_report.pdf      myminio/miscellaneous/
-mc cp network_security_policy.docx myminio/miscellaneous/
+# 1. Upload documents to MinIO
+mc cp firewall.log myminio/kv_log/org-1/proj-1/
+mc cp incident_report.pdf myminio/kv_log/org-1/proj-1/
 
-# 2. Trigger ingestion
+# 2. Ingest into RAG
 curl -X POST http://localhost:8100/api/rag/ingest \
   -H "Content-Type: application/json" \
-  -d '{
-    "org_id": "myorg",
-    "project_id": "myproject"
-  }'
+  -d '{"org_id": "org-1", "project_id": "proj-1"}'
 
-# 3. Query — Unstructured (document search)
+# 3. Ask questions
 curl -X POST http://localhost:8100/api/rag/query \
   -H "Content-Type: application/json" \
   -d '{
-    "question": "What is the password policy for admin accounts?",
-    "org_id": "myorg",
-    "project_id": "myproject"
+    "question": "What is the incident response procedure?",
+    "org_id": "org-1",
+    "project_id": "proj-1"
   }'
 
-# 4. Query — Structured (Text-to-SQL, if databases are connected)
+# 4. Cross-source correlation
+curl -X POST http://localhost:8100/api/rag/correlate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "question": "What do we know about 172.16.0.51?",
+    "org_id": "org-1",
+    "project_id": "proj-1"
+  }'
+
+# 5. Force a specific strategy
 curl -X POST http://localhost:8100/api/rag/query \
   -H "Content-Type: application/json" \
   -d '{
-    "question": "How many critical firewall alerts were detected in the last 24 hours?",
-    "org_id": "myorg",
-    "project_id": "myproject"
-  }'
-
-# 5. Force a specific intent
-curl -X POST http://localhost:8100/api/rag/query \
-  -H "Content-Type: application/json" \
-  -d '{
-    "question": "Show me everything about brute force attacks",
-    "org_id": "myorg",
-    "project_id": "myproject",
+    "question": "Show brute force patterns",
+    "org_id": "org-1",
+    "project_id": "proj-1",
     "intent": "hybrid"
   }'
 ```
 
 ---
 
-## Project Structure
+## Advanced Features
+
+### Knowledge Graph (Neo4j)
+
+When enabled, the system builds an entity relationship graph during ingestion:
 
 ```
-sokwatch-rag/
-├── .env.example                   # Environment variable template
-├── pyproject.toml                 # Python project metadata & dependencies
-├── docker-compose.qdrant.yml     # Docker Compose for Qdrant
-├── config.py                      # All settings (Pydantic BaseSettings)
-│
-├── api/
-│   └── main.py                    # FastAPI app, endpoints, entry point
-│
-├── router/
-│   └── query_router.py            # Intent classification & hybrid merger
-│
-├── pipelines/
-│   ├── unstructured_rag.py        # Vector RAG: ingest + query pipelines
-│   ├── text_to_sql.py             # Text-to-SQL: LLM → SQL → execute
-│   └── sql_validator.py           # SQL safety guardrails
-│
-├── ingestion/
-│   ├── minio_loader.py            # MinIO document scanner & downloader
-│   ├── extractors.py              # Text extraction (PDF, DOCX, TXT, etc.)
-│   └── chunker.py                 # Text chunking (recursive / fixed)
-│
-├── embeddings/
-│   └── embedding_service.py       # Embedding providers (Ollama/local/OpenAI)
-│
-├── schema/
-│   └── catalog.py                 # Database schema catalog for Text-to-SQL
-│
-└── vectordb/
-    └── qdrant_store.py            # Qdrant CRUD + multi-tenant search
+(IP:172.16.0.51)──CONNECTS_TO──►(IP:10.0.0.5)
+       │                              │
+   TRIGGERS                      TRIGGERS
+       │                              │
+       ▼                              ▼
+(Alert:brute_force)            (Alert:port_scan)
+       │                              │
+   MATCHES                       MATCHES
+       │                              │
+       ▼                              ▼
+(Rule:ET-2024-001)            (Rule:ET-2024-042)
 ```
+
+At query time, the graph provides **multi-hop context** — if you ask about `172.16.0.51`, the system also retrieves its connected IPs, triggered alerts, and matching rules.
+
+**Access Neo4j Browser:** http://localhost:7474 (neo4j / sokwatch123)
+
+### Cross-Encoder Reranking
+
+The `BAAI/bge-reranker-base` model (110M parameters) scores (query, document) pairs jointly using cross-attention, providing much more accurate relevance scores than cosine similarity. The model is lazy-loaded on first use.
+
+### Feedback Analysis
+
+Query logs in `data/feedback/` can be analyzed to identify:
+- Low-confidence queries that need better coverage
+- Slow queries that need optimization
+- Strategy distribution (which pipelines get used most)
+- Reranking impact on result quality
 
 ---
 
 ## Troubleshooting
 
 ### Ollama connection refused
-
-```
-Error: Connection refused at http://localhost:11434
-```
-
-**Fix:** Make sure Ollama is running:
 
 ```bash
 ollama serve                    # Start the server
@@ -600,24 +739,24 @@ ollama list                     # Verify models are pulled
 
 ### Qdrant not reachable
 
-```
-Error: Connection refused at localhost:6333
+```bash
+# Docker:
+docker ps | grep qdrant
+docker compose -f docker-compose.qdrant.yml up -d
+
+# Windows binary:
+.\qdrant.exe
 ```
 
-**Fix:** Check the Qdrant container:
+### Neo4j connection failed
 
 ```bash
-docker ps | grep qdrant         # Should show sokwatch-qdrant running
-docker compose -f docker-compose.qdrant.yml up -d   # Restart if needed
+docker ps | grep neo4j          # Check container
+docker logs sokwatch-neo4j      # View logs
+# Verify: http://localhost:7474 should load the browser UI
 ```
 
 ### `unstructured` import errors
-
-```
-ModuleNotFoundError: No module named 'unstructured'
-```
-
-**Fix:** Install with system deps:
 
 ```bash
 sudo apt install -y libmagic1 poppler-utils tesseract-ocr
@@ -626,32 +765,22 @@ pip install "unstructured[all-docs]"
 
 ### No documents found during ingestion
 
-**Fix:** Verify MinIO connectivity and bucket contents:
-
 ```bash
-# Install MinIO client
-wget https://dl.min.io/client/mc/release/linux-amd64/mc
-chmod +x mc && sudo mv mc /usr/local/bin/
-
-# Configure
-mc alias set myminio http://localhost:9010 sokwatch sokwatchpass
-
-# List bucket
-mc ls myminio/miscellaneous/
+# Verify MinIO connectivity
+mc alias set myminio http://your-minio:9010 sokwatch sokwatchpass
+mc ls myminio/kv_log/
 ```
 
 ### Python version too old
 
-```
-requires-python = ">=3.12"
-```
-
-**Fix:** Install Python 3.12:
-
 ```bash
+# Ubuntu:
 sudo add-apt-repository ppa:deadsnakes/ppa
-sudo apt update
-sudo apt install -y python3.12 python3.12-venv python3.12-dev
+sudo apt install -y python3.12 python3.12-venv
+
+# Windows:
+pyenv install 3.12.8
+pyenv global 3.12.8
 ```
 
 ---
@@ -660,10 +789,12 @@ sudo apt install -y python3.12 python3.12-venv python3.12-dev
 
 - [ ] Python 3.12+ installed
 - [ ] Virtual environment created and dependencies installed
-- [ ] Ollama running with models pulled
-- [ ] Qdrant container running on port 6333
-- [ ] `.env` file configured with correct endpoints
-- [ ] MinIO accessible with documents in the target bucket
+- [ ] Ollama running with models pulled (`mistral-nemo`, `nomic-embed-text`)
+- [ ] Qdrant running on port 6333
+- [ ] `.env` configured with correct endpoints
+- [ ] MinIO accessible with documents in target bucket
+- [ ] (Optional) Neo4j running on port 7687 for Knowledge Graph
+- [ ] (Optional) `sentence-transformers` installed for reranking
 - [ ] `python -m api.main` starts without errors
 - [ ] `GET /api/rag/health` returns `"healthy"`
 - [ ] Documents ingested via `POST /api/rag/ingest`
